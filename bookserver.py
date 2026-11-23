@@ -32,6 +32,7 @@ import os
 import re
 import shutil
 import struct
+import subprocess
 import threading
 import time
 import zipfile
@@ -62,6 +63,7 @@ EXTS = (".epub", ".pdf", ".mobi", ".azw3", ".txt", ".cbz", ".cbr", ".djvu", ".fb
 MAX_UPLOAD = 96 * 1024 * 1024
 
 COOKIE_NAME = "bs_auth"
+COOKIE_RO = "bs_ro"          # 只读 cookie：仅 /read/ 页下发，用于在线阅读
 COOKIE_MAXAGE = 30 * 24 * 3600
 TOKEN = hashlib.sha256(("bookshelf:" + CODE).encode("utf-8")).hexdigest() if CODE else ""
 
@@ -216,7 +218,7 @@ def scan_books(force=False):
                         "pct": max(0, min(100, int(round(pct)))),
                         "readAt": int(pr.get("t") or 0),
                         "readN": int(pr.get("n") or 0),
-                        "readSec": int(pr.get("tot") or 0),
+                        "readSec": int(pr.get("tot") or 0), "arch": 1 if pr.get("arch") else 0,
                     }
                 )
     except FileNotFoundError:
@@ -267,7 +269,7 @@ def books_from_db(limit=None, offset=0):
             "pct": max(0, min(100, int(round(pct)))),
             "readAt": int(pr.get("t") or 0),
             "readN": int(pr.get("n") or 0),
-            "readSec": int(pr.get("tot") or 0),
+            "readSec": int(pr.get("tot") or 0), "arch": 1 if pr.get("arch") else 0,
         })
     if limit is None and out:
         _DB_BOOKS_CACHE.update(t=time.time(), books=out)
@@ -367,6 +369,30 @@ def move_book(rel, target):
 
 
 BOOKS_ROOT = os.path.dirname(BASE.rstrip("/"))
+
+# 只读 token：给不支持 Basic 认证的 OPDS 客户端用的免认证旁路
+RO_TOKEN_FILE = os.path.join(BOOKS_ROOT, ".opds_token")
+
+
+def _load_ro_token():
+    try:
+        with open(RO_TOKEN_FILE, "r", encoding="utf-8") as fh:
+            t = fh.read().strip()
+        if len(t) >= 16:
+            return t
+    except OSError:
+        pass
+    t = hashlib.sha256(os.urandom(32)).hexdigest()[:32]
+    try:
+        with open(RO_TOKEN_FILE, "w", encoding="utf-8") as fh:
+            fh.write(t + "\n")
+        os.chmod(RO_TOKEN_FILE, 0o600)
+    except OSError:
+        return ""
+    return t
+
+
+RO_TOKEN = _load_ro_token()
 COVER_DIR = os.path.join(BOOKS_ROOT, ".covers")
 TRASH_DIR = os.path.join(BOOKS_ROOT, ".trash")
 TRASH_DAYS = int(os.environ.get("BOOK_TRASH_DAYS", "30") or 30)
@@ -478,6 +504,70 @@ def thumb_for(rel):
     return small
 
 
+PDF_COVER_MAX_W = 900
+
+
+def pdf_cover_bytes(path):
+    exe = shutil.which("pdftoppm")
+    if not exe:
+        return None
+    import tempfile
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, "cover")
+            subprocess.run(
+                [exe, "-f", "1", "-l", "1", "-singlefile", "-jpeg",
+                 "-r", "96", "-scale-to", str(PDF_COVER_MAX_W), path, out],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+            p = out + ".jpg"
+            if os.path.isfile(p) and os.path.getsize(p) > 0:
+                with open(p, "rb") as fh:
+                    return fh.read()
+    except Exception:
+        return None
+    return None
+
+
+def _warm_pdf_covers(books):
+    """后台补齐封面与缩略图缓存，顺序：PDF 封面优先，其次缺缩略图的任意书。"""
+    try:
+        time.sleep(5)
+        for b in books:
+            if (b.get("ext") or "").lower() != "pdf":
+                continue
+            rel = b.get("rel")
+            if not rel:
+                continue
+            tgt = _cover_target(rel)
+            if any(os.path.exists(tgt + e) for e in (".jpg", ".png", ".gif", ".webp")):
+                continue
+            try:
+                cover_for(rel)
+            except Exception:
+                pass
+            time.sleep(1)
+        # 再补缩略图：网格视图首屏不再逐张现算（单张 0.5-1.6s）
+        for b in books:
+            rel = b.get("rel")
+            if not rel:
+                continue
+            if os.path.exists(_thumb_target(rel)):
+                continue
+            try:
+                thumb_for(rel)
+            except Exception:
+                pass
+            time.sleep(0.5)
+    except Exception:
+        pass
+
+
+def start_pdf_cover_warm(books):
+    th = threading.Thread(target=_warm_pdf_covers, args=(list(books),), daemon=True)
+    th.start()
+    return th
+
+
 def cover_for(rel):
     """取（必要时现场生成并缓存）封面，返回 (字节, 扩展名) 或 None。"""
     path = os.path.join(BASE, rel)
@@ -491,17 +581,24 @@ def cover_for(rel):
                     return (fh.read(), ext)
             except OSError:
                 return None
-    if not rel.lower().endswith(".epub"):
-        return None
-    got = epub_cover_bytes(path)
-    if not got:
-        return None
-    full, data = got
-    ext = os.path.splitext(full)[1].lower()
-    if ext == ".jpeg":
+    low = rel.lower()
+    if low.endswith(".epub"):
+        got = epub_cover_bytes(path)
+        if not got:
+            return None
+        full, data = got
+        ext = os.path.splitext(full)[1].lower()
+        if ext == ".jpeg":
+            ext = ".jpg"
+        if ext not in (".jpg", ".png", ".gif", ".webp"):
+            ext = ".jpg"
+    elif low.endswith(".pdf"):
+        data = pdf_cover_bytes(path)
+        if not data:
+            return None
         ext = ".jpg"
-    if ext not in (".jpg", ".png", ".gif", ".webp"):
-        ext = ".jpg"
+    else:
+        return None
     if len(data) <= 3 * 1024 * 1024:
         try:
             os.makedirs(COVER_DIR, exist_ok=True)
@@ -1231,7 +1328,7 @@ class _EpubHtmlCleaner(HTMLParser):
             self._emit()
             url = self._img_url(ad.get("src", ""))
             alt = xesc(ad.get("alt", ""))
-            self.seq.append(("p", '<p><img src="%s" alt="%s"></p>' % (url, alt)))
+            self.seq.append(("p", '<p class="imgp"><img src="%s" alt="%s"></p>' % (url, alt)))
         elif tag in ("b", "strong"):
             self.has_bold = True
 
@@ -1486,7 +1583,7 @@ class _Kf8HtmlCleaner(HTMLParser):
             if num is not None:
                 url = "/kimg/%s/%d" % (self.ukey, num)
                 self.seq.append(
-                    ("p", '<p><img src="%s" alt="%s"></p>' % (url, alt)))
+                    ("p", '<p class="imgp"><img src="%s" alt="%s"></p>' % (url, alt)))
 
     def handle_endtag(self, tag):
         if tag == "head":
@@ -2226,6 +2323,7 @@ function render(){
       '<div class="meta"><span>'+hs(b.size)+'</span>'+
       (b.dir && CAT==="__all" ? '<span class="tag">'+esc(b.dir)+'</span>' : '')+
       (b.pct ? '<span class="tag pct">已读 '+b.pct+'%</span>' : '')+
+      (b.arch ? '<span class="tag pct">已归档</span>' : '')+
       (b.readAt ? '<span class="tag when">'+when(b.readAt)+'</span>' : '')+'</div>'+
       '<div class="acts">'+(canRead?'<a class="btn pri" href="/read/'+enc+'">阅读</a>':'')+
       '<a class="btn" href="/file/'+enc+'" download>下载</a>'+
@@ -2506,7 +2604,7 @@ fetch('/api/books').then(function(r){return r.json()}).then(function(all){
     var enc = encodeURI(b.rel);
     var canRead = b.ext === 'epub' || b.ext === 'pdf' || b.ext === 'txt' || b.ext === 'mobi' || b.ext === 'azw3';
     return '<div class="card"><div class="title">'+esc(b.name)+'</div>'+
-      '<div class="meta"><span>已读 '+b.pct+'%</span>'+
+      '<div class="meta"><span>'+(b.arch?'已归档 · ':'')+'已读 '+b.pct+'%</span>'+
       '<span>累计 '+dur(b.readSec||0)+'</span>'+
       '<span>上次 '+when(b.readAt)+'</span>'+
       (b.readN ? '<span>打开 '+b.readN+' 次</span>' : '')+'</div>'+
@@ -2810,7 +2908,9 @@ button:active{background:var(--btnact)}
 .page p.cont,#src p.cont{text-indent:0}
 .page p.ch,#src p.ch{text-indent:0;text-align:center;font-weight:600;margin-top:.35em}
 .page p:last-child{margin-bottom:0}
-.page img,#src img{max-width:100%;height:auto;max-height:calc(100vh - 160px)}
+.page img,#src img{max-width:100%!important;width:auto!important;height:auto!important;max-height:var(--imgmax,calc(100vh - 150px))!important;object-fit:contain;display:block;margin:0 auto}
+.page svg,#src svg{max-width:100%!important;height:auto!important}
+.page p.imgp,#src p.imgp{text-indent:0;text-align:center;margin:.5em 0}
 #tocWrap{position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:20}
 #tocBox{position:absolute;left:0;top:0;bottom:0;width:82%;max-width:340px;background:var(--bar);
  display:flex;flex-direction:column;border-right:1px solid var(--bd)}
@@ -2839,6 +2939,15 @@ button:active{background:var(--btnact)}
  #back{padding:9px 8px}
  .page{padding:14px 16px 20px}
 }
+.endpg{position:absolute;inset:0;display:none;padding:24px 20px;box-sizing:border-box;align-items:center;justify-content:center;text-align:center}
+.endpg.on{display:flex}
+.endcard{width:100%;max-width:420px;border:1px solid var(--bd);border-radius:14px;background:var(--pgbg);padding:22px 18px;box-sizing:border-box}
+.endcard h3{margin:0 0 8px;font-size:17px;font-weight:600;text-indent:0}
+.endcard p{margin:0 0 14px;font-size:13px;color:var(--mut);line-height:1.7;text-indent:0}
+.endrow{display:flex;gap:10px}
+.endrow button{flex:1;min-height:44px;font-size:14px}
+#archYes{background:var(--barfg);color:var(--pgbg);border-color:var(--barfg)}
+.enddone{font-size:13px;color:var(--mut);margin:12px 0 0;text-indent:0}
 </style></head><body>
 <div id="top"><button id="back" type="button">‹ 书库</button>
 <span class="t">__TITLE__</span>
@@ -3031,8 +3140,57 @@ function pgSave(k){
   }catch(e){}
 }
 
+if (!window.__imgRelayout){ window.__imgRelayout = 1;
+  document.addEventListener("load", function(ev){ var t = ev.target;
+    if (t && t.tagName === "IMG"){
+      clearTimeout(window.__imgRz);
+      window.__imgRz = setTimeout(function(){ try{ paginate(true); }catch(e){} }, 260);
+    } }, true);
+}
+/* ---------- 读完归档 ---------- */
+var ENDP=null, atEnd=false, ARCHED=false, ARCH_SKIP=false;
+function isLastChapter(){ return true; }
+function buildEndPage(){
+  if(ENDP){ try{ pages.removeChild(ENDP); }catch(e){} ENDP=null; }
+  atEnd=false;
+  if(ARCH_SKIP || !isLastChapter()) return;
+  ENDP=document.createElement("div"); ENDP.className="endpg";
+  ENDP.innerHTML='<div class="endcard"><h3>全书已读完</h3><p class="endsub">这是最后一页。要把这本书归档吗？<br>归档只做标记，书仍留在书库。</p><div class="endrow"><button id="archYes" type="button">读完归档</button><button id="archNo" type="button">先不归档</button></div><p class="enddone"></p></div>';
+  pages.appendChild(ENDP);
+  ENDP.querySelector("#archYes").onclick=function(){ archSet(ARCHED?0:1); };
+  ENDP.querySelector("#archNo").onclick=function(){ ARCH_SKIP=true; showEnd(false); };
+  renderArch();
+  fetch("/api/progress?rel="+encodeURIComponent(REL)).then(function(r){return r.json();})
+    .then(function(d){ ARCHED=!!(d&&d.arch); renderArch(); }).catch(function(){});
+}
+function renderArch(){
+  if(!ENDP) return;
+  var b=ENDP.querySelector("#archYes"), n=ENDP.querySelector("#archNo"), t=ENDP.querySelector(".enddone");
+  if(ARCHED){ b.textContent="撤销归档"; n.textContent="返回正文"; t.textContent="已归档"; }
+  else { b.textContent="读完归档"; n.textContent="先不归档"; t.textContent=""; }
+}
+function archSet(on){
+  fetch("/api/archive",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({rel:REL,on:on})})
+    .then(function(r){return r.json();})
+    .then(function(d){ if(!d||!d.ok) return; ARCHED=!!d.arch; renderArch(); })
+    .catch(function(){});
+}
+function showEnd(on){
+  if(!ENDP) return;
+  if(on){
+    if(PGEL[cur]) PGEL[cur].classList.remove("on");
+    ENDP.classList.add("on"); atEnd=true;
+    document.getElementById("pg").textContent=total+"/"+total;
+    document.getElementById("seekBar").style.width="100%";
+    fetch("/api/progress?rel="+encodeURIComponent(REL)).then(function(r){return r.json();})
+      .then(function(d){ ARCHED=!!(d&&d.arch); renderArch(); }).catch(function(){});
+  } else { ENDP.classList.remove("on"); atEnd=false; showPage(cur); }
+}
 function paginate(keep){
   var ratio = keep ? pageRatio() : 0;
+  var __h = (pages.clientHeight || window.innerHeight || 0) - 56;
+  pages.style.setProperty('--imgmax', Math.max(120, __h) + 'px');
   if (pages.clientHeight < 80 && document.body.clientHeight > 80){
     requestAnimationFrame(function(){ paginate(keep); });
     return;
@@ -3046,6 +3204,8 @@ function paginate(keep){
   src.textContent = "";
   for (var i=0;i<P.length;i++){ P[i].__oidx = i; src.appendChild(P[i]); }
   var items = [].slice.call(P), idx = 0, pg = null;
+  for (var _z=0;_z<items.length;_z++){ var _q=items[_z];
+    if(_q && _q.querySelector && !_q.textContent.replace(/\s/g,'') && _q.querySelector('img,svg,picture')) _q.classList.add('imgp'); }
   PGEL = []; paraPage = new Array(P.length);
   function mk(){
     pg = document.createElement("div");
@@ -3057,6 +3217,7 @@ function paginate(keep){
   mk();
   while (idx < items.length){
     var el = items[idx], oi = el.__oidx;
+    if (el.classList && el.classList.contains('imgp') && pg.childElementCount) mk();
     pg.appendChild(el);
     if (_over(pg)){
       pg.removeChild(el);
@@ -3081,6 +3242,7 @@ function paginate(keep){
   while (PGEL.length > 1 && !PGEL[PGEL.length-1].childElementCount){
     pages.removeChild(PGEL[PGEL.length-1]); PGEL.pop();
   }
+  buildEndPage();
   for (var q=0;q<PGEL.length;q++){ PGEL[q].style.visibility = ""; PGEL[q].classList.remove("on"); }
   total = PGEL.length;
   pgSave(pk);
@@ -3094,12 +3256,13 @@ function showPage(n){
   cur = n;
   var el = PGEL[cur];
   if (el){ el.classList.add("on"); el.scrollTop = 0; }
+  atEnd = false; if (ENDP) ENDP.classList.remove("on");
   document.getElementById("pg").textContent = (cur + 1) + "/" + total;
   document.getElementById("seekBar").style.width = (total > 1 ? (cur / (total - 1) * 100) : 100) + "%";
   saveSoon();
 }
-function nextPage(){ if (cur < total - 1) showPage(cur + 1); }
-function prevPage(){ if (cur > 0) showPage(cur - 1); }
+function nextPage(){ if (atEnd) return; if (cur < total - 1) showPage(cur + 1); else showEnd(true); }
+function prevPage(){ if (atEnd){ showEnd(false); return; } if (cur > 0) showPage(cur - 1); }
 
 /* ---------- TTS 朗读（Web Speech） ---------- */
 var TTS_ON=false, TTS_WAIT=500;
@@ -3449,7 +3612,9 @@ button:active{background:var(--btnact)}
 .page p.cont,#src p.cont{text-indent:0}
 .page p.ch,#src p.ch{text-indent:0;text-align:center;font-weight:600;margin-top:.35em}
 .page p:last-child{margin-bottom:0}
-.page img,#src img{max-width:100%;height:auto;max-height:calc(100vh - 160px)}
+.page img,#src img{max-width:100%!important;width:auto!important;height:auto!important;max-height:var(--imgmax,calc(100vh - 150px))!important;object-fit:contain;display:block;margin:0 auto}
+.page svg,#src svg{max-width:100%!important;height:auto!important}
+.page p.imgp,#src p.imgp{text-indent:0;text-align:center;margin:.5em 0}
 #loading{position:fixed;inset:52px 0 0;display:none;align-items:center;justify-content:center;
  flex-direction:column;gap:10px;background:var(--pgbg);color:var(--mut);z-index:7;font-size:14px}
 #loading.on{display:flex}
@@ -3484,6 +3649,15 @@ button:active{background:var(--btnact)}
  #back{padding:9px 8px}
  .page{padding:14px 16px 20px}
 }
+.endpg{position:absolute;inset:0;display:none;padding:24px 20px;box-sizing:border-box;align-items:center;justify-content:center;text-align:center}
+.endpg.on{display:flex}
+.endcard{width:100%;max-width:420px;border:1px solid var(--bd);border-radius:14px;background:var(--pgbg);padding:22px 18px;box-sizing:border-box}
+.endcard h3{margin:0 0 8px;font-size:17px;font-weight:600;text-indent:0}
+.endcard p{margin:0 0 14px;font-size:13px;color:var(--mut);line-height:1.7;text-indent:0}
+.endrow{display:flex;gap:10px}
+.endrow button{flex:1;min-height:44px;font-size:14px}
+#archYes{background:var(--barfg);color:var(--pgbg);border-color:var(--barfg)}
+.enddone{font-size:13px;color:var(--mut);margin:12px 0 0;text-indent:0}
 </style></head><body>
 <div id="top"><button id="back" type="button">‹ 书库</button>
 <span class="t" id="chapTitle">__TITLE__</span>
@@ -3667,8 +3841,57 @@ function pgSave(k){
   }catch(e){}
 }
 
+if (!window.__imgRelayout){ window.__imgRelayout = 1;
+  document.addEventListener("load", function(ev){ var t = ev.target;
+    if (t && t.tagName === "IMG"){
+      clearTimeout(window.__imgRz);
+      window.__imgRz = setTimeout(function(){ try{ paginate(true); }catch(e){} }, 260);
+    } }, true);
+}
+/* ---------- 读完归档 ---------- */
+var ENDP=null, atEnd=false, ARCHED=false, ARCH_SKIP=false;
+function isLastChapter(){ return curChap>=totalChapters-1; }
+function buildEndPage(){
+  if(ENDP){ try{ pages.removeChild(ENDP); }catch(e){} ENDP=null; }
+  atEnd=false;
+  if(ARCH_SKIP || !isLastChapter()) return;
+  ENDP=document.createElement("div"); ENDP.className="endpg";
+  ENDP.innerHTML='<div class="endcard"><h3>全书已读完</h3><p class="endsub">这是最后一页。要把这本书归档吗？<br>归档只做标记，书仍留在书库。</p><div class="endrow"><button id="archYes" type="button">读完归档</button><button id="archNo" type="button">先不归档</button></div><p class="enddone"></p></div>';
+  pages.appendChild(ENDP);
+  ENDP.querySelector("#archYes").onclick=function(){ archSet(ARCHED?0:1); };
+  ENDP.querySelector("#archNo").onclick=function(){ ARCH_SKIP=true; showEnd(false); };
+  renderArch();
+  fetch("/api/progress?rel="+encodeURIComponent(REL)).then(function(r){return r.json();})
+    .then(function(d){ ARCHED=!!(d&&d.arch); renderArch(); }).catch(function(){});
+}
+function renderArch(){
+  if(!ENDP) return;
+  var b=ENDP.querySelector("#archYes"), n=ENDP.querySelector("#archNo"), t=ENDP.querySelector(".enddone");
+  if(ARCHED){ b.textContent="撤销归档"; n.textContent="返回正文"; t.textContent="已归档"; }
+  else { b.textContent="读完归档"; n.textContent="先不归档"; t.textContent=""; }
+}
+function archSet(on){
+  fetch("/api/archive",{method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({rel:REL,on:on})})
+    .then(function(r){return r.json();})
+    .then(function(d){ if(!d||!d.ok) return; ARCHED=!!d.arch; renderArch(); })
+    .catch(function(){});
+}
+function showEnd(on){
+  if(!ENDP) return;
+  if(on){
+    if(PGEL[cur]) PGEL[cur].classList.remove("on");
+    ENDP.classList.add("on"); atEnd=true;
+    document.getElementById("pg").textContent=total+"/"+total;
+    document.getElementById("seekBar").style.width="100%";
+    fetch("/api/progress?rel="+encodeURIComponent(REL)).then(function(r){return r.json();})
+      .then(function(d){ ARCHED=!!(d&&d.arch); renderArch(); }).catch(function(){});
+  } else { ENDP.classList.remove("on"); atEnd=false; showPage(cur); }
+}
 function paginate(keep){
   var ratio=keep?inRatio():0;
+  var __h=(pages.clientHeight||window.innerHeight||0)-56;
+  pages.style.setProperty('--imgmax',Math.max(120,__h)+'px');
   if(pages.clientHeight<80&&document.body.clientHeight>80){
     requestAnimationFrame(function(){ paginate(keep); });
     return;
@@ -3681,6 +3904,8 @@ function paginate(keep){
   src.textContent="";
   for(var i=0;i<P.length;i++){ P[i].__oidx=i; src.appendChild(P[i]); }
   var items=[].slice.call(P), idx=0, pg=null;
+  for(var _z=0;_z<items.length;_z++){var _q=items[_z];
+    if(_q&&_q.querySelector&&!_q.textContent.replace(/\s/g,'')&&_q.querySelector('img,svg,picture'))_q.classList.add('imgp');}
   PGEL=[]; paraPage=new Array(P.length);
   function mk(){
     pg=document.createElement("div"); pg.className="page on";
@@ -3689,6 +3914,7 @@ function paginate(keep){
   mk();
   while(idx<items.length){
     var el=items[idx], oi=el.__oidx;
+    if(el.classList&&el.classList.contains('imgp')&&pg.childElementCount) mk();
     pg.appendChild(el);
     if(_over(pg)){
       pg.removeChild(el);
@@ -3713,6 +3939,7 @@ function paginate(keep){
   while(PGEL.length>1&&!PGEL[PGEL.length-1].childElementCount){
     pages.removeChild(PGEL[PGEL.length-1]); PGEL.pop();
   }
+  buildEndPage();
   for(var q=0;q<PGEL.length;q++){ PGEL[q].style.visibility=""; PGEL[q].classList.remove("on"); }
   total=PGEL.length;
   pgSave(pk);
@@ -3724,15 +3951,19 @@ function showPage(n){
   cur=n;
   var el=PGEL[cur];
   if(el){ el.classList.add("on"); el.scrollTop=0; }
+  atEnd=false; if(ENDP) ENDP.classList.remove("on");
   document.getElementById("pg").textContent=(cur+1)+"/"+total;
   document.getElementById("seekBar").style.width=(total>1?(cur/(total-1)*100):100)+"%";
   saveSoon();
 }
 function nextPage(){
+  if(atEnd) return;
   if(cur<total-1) showPage(cur+1);
   else if(curChap<totalChapters-1) loadChapter(curChap+1,0);
+  else showEnd(true);
 }
 function prevPage(){
+  if(atEnd){ showEnd(false); return; }
   if(cur>0) showPage(cur-1);
   else if(curChap>0) loadChapter(curChap-1,1);
 }
@@ -4805,19 +5036,67 @@ rendition.on("relocated", function(loc){
 """
 
 
+# ---- 目录(TOC)响应缓存 ----
+# chapters 表 217MB 且在 SD 卡上，单本书 TOC 查询约 110-140ms；
+# 章节结构入库后基本不变，按 rel 缓存 JSON 原文与预压缩体，TTL 10 分钟。
+_TOC_CACHE = {}
+_TOC_LOCK = threading.Lock()
+_TOC_TTL = 600.0
+
+
+# ---- OPDS feed 响应缓存 ----
+# 整条 feed 现拼约 350ms（214 本、348KB），重复请求直接复用；
+# TTL 取 10s，兼顾「导入新书后很快可见」与命中率，缓存加锁防并发写。
+_OPDS_CACHE = {}
+_OPDS_CACHE_LOCK = threading.Lock()
+_OPDS_TTL = 10.0
+
+
+def _opds_cache_get(key):
+    now = time.time()
+    with _OPDS_CACHE_LOCK:
+        ent = _OPDS_CACHE.get(key)
+        if ent is not None and now - ent[0] <= _OPDS_TTL:
+            return ent[1]
+    return None
+
+
+def _opds_cache_put(key, body):
+    # 同时存原始体与预压缩体：命中时省掉每次 300KB+ 的 gzip 压缩开销
+    raw = body.encode("utf-8") if isinstance(body, str) else body
+    gz = gzip.compress(raw, compresslevel=1) if len(raw) >= 1024 else None
+    with _OPDS_CACHE_LOCK:
+        if len(_OPDS_CACHE) > 24:
+            _OPDS_CACHE.clear()
+        _OPDS_CACHE[key] = (time.time(), (body, gz))
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "BookShelf/1.0"
     protocol_version = "HTTP/1.1"
+    # 关 Nagle：响应头和正文是两次 write，开着时客户端会等 40ms 级 delayed-ACK
+    disable_nagle_algorithm = True
 
     def log_message(self, fmt, *args):
-        pass
+        # 2026-11-14：由静默改为记录，便于排查客户端（OPDS/App）连接问题
+        import sys
+        try:
+            line = fmt % args
+            line = re.sub(r"/t/[0-9a-fA-F]{16,}", "/t/***", line)   # 脱敏
+            sys.stderr.write("[%s] %s - %s\n" % (
+                time.strftime("%m-%d %H:%M:%S"), self.address_string(),
+                line))
+            sys.stderr.flush()
+        except Exception:
+            pass
 
     # 可走 gzip 的文本类型（按子串匹配）
     _GZIP_CTYPES = ("text/", "application/json", "application/javascript",
                     "application/xml", "application/xhtml", "+xml")
     _GZIP_MIN = 1024
 
-    def _send(self, code, body, ctype="text/html; charset=utf-8", extra=None, head_only=False):
+    def _send(self, code, body, ctype="text/html; charset=utf-8", extra=None, head_only=False,
+              gz_body=None):
         if isinstance(body, str):
             body = body.encode("utf-8")
         headers = {
@@ -4828,6 +5107,10 @@ class Handler(BaseHTTPRequestHandler):
         }
         for k, v in (extra or {}).items():
             headers[k] = v
+        if getattr(self, "_set_ro_cookie", False) and RO_TOKEN:
+            headers["Set-Cookie"] = ("%s=%s; Path=/; Max-Age=7200; HttpOnly; SameSite=Lax"
+                                     % (COOKIE_RO, RO_TOKEN))
+            self._set_ro_cookie = False
         # 文本响应带 ETag：同一页重复打开走 304，省掉渲染后的压缩与整段传输
         if code == 200 and len(body) >= self._GZIP_MIN:
             etag = '"%s"' % hashlib.md5(body).hexdigest()
@@ -4848,7 +5131,7 @@ class Handler(BaseHTTPRequestHandler):
         is_text = any(tok in ctype for tok in self._GZIP_CTYPES)
         if (code == 200 and is_text and "gzip" in ae
                 and len(body) >= self._GZIP_MIN):
-            body = gzip.compress(body, compresslevel=1)
+            body = gz_body if gz_body is not None else gzip.compress(body, compresslevel=1)
             headers["Content-Encoding"] = "gzip"
             headers["Vary"] = "Accept-Encoding"
         headers["Content-Length"] = str(len(body))
@@ -4883,12 +5166,18 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------------- 认证 ----------------
 
-    def is_authed(self):
+    def is_authed(self, ro=True):
         if not CODE:
             return True
+        cur = urlparse(self.path).path
+        ro_ok = (ro and RO_TOKEN
+                 and (cur == "/" or cur == "/progress"
+                      or cur.startswith(self.RO_ALLOW)))
         for part in self.headers.get("Cookie", "").split(";"):
             k, _, v = part.strip().partition("=")
             if k == COOKIE_NAME and v and hmac.compare_digest(v, TOKEN):
+                return True
+            if ro_ok and k == COOKIE_RO and v and hmac.compare_digest(v, RO_TOKEN):
                 return True
         auth = self.headers.get("Authorization", "")
         if auth.startswith("Basic "):
@@ -4938,7 +5227,18 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/login":
             return self.handle_login()
-        if not self.is_authed():
+        if path == "/progress":
+            # 进度上报允许只读 cookie（在线阅读页会调用），无需完整权限
+            if not self.is_authed(ro=True):
+                return self._json(401, {"error": "需要登录"})
+            return self.handle_progress()
+        if path == "/api/archive":
+            # 读完归档：阅读页触发，允许只读 cookie
+            if not self.is_authed(ro=True):
+                return self._json(401, {"error": "需要登录"})
+            return self.handle_archive()
+        if not self.is_authed(ro=False):
+            # 上传/删除/移动等写操作只认完整认证，只读 cookie 一律不放行
             return self._json(401, {"error": "需要登录"})
         if path == "/upload":
             return self.handle_upload()
@@ -4962,9 +5262,32 @@ class Handler(BaseHTTPRequestHandler):
         # 复用 GET 路由；_send 与 serve_file 均已按 HEAD 跳过响应体写入
         return self.do_GET()
 
+    # token 模式允许的只读路径前缀
+    RO_ALLOW = ("/opds", "/file/", "/cover/", "/thumb/", "/read/", "/static/", "/api/")
+
     def do_GET(self):
         parsed = urlparse(self.path)
         path = parsed.path
+
+        # ---- 只读 token 旁路：/t/<token>/<真实路径> ----
+        if path.startswith("/t/"):
+            seg, _, rest = path[3:].partition("/")
+            if RO_TOKEN and hmac.compare_digest(seg, RO_TOKEN):
+                if rest:
+                    real = "/" + rest
+                else:
+                    # 带尾斜杠 -> 网页书架首页；不带 -> OPDS 根 feed
+                    real = "/" if path.endswith("/") else "/opds"
+                if real == "/" or real.startswith(self.RO_ALLOW):
+                    self._ro = True
+                    if real == "/" or real.startswith("/read/"):
+                        # 网页书架首页与阅读页：下发只读 cookie，
+                        # 页面内 /api/ 等绝对路径请求才能通过认证
+                        self._set_ro_cookie = True
+                    q = parsed.query
+                    path = real
+                    parsed = urlparse(path + (("?" + q) if q else ""))
+                    self.path = path + (("?" + q) if q else "")
 
         if path == "/login":
             nxt = (parse_qs(parsed.query).get("next") or ["/"])[0]
@@ -4974,11 +5297,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/logout":
             return self.logout(parsed)
 
-        if not self.is_authed():
+        if not getattr(self, "_ro", False) and not self.is_authed():
             if path.startswith("/static/") or path == "/favicon.ico":
                 pass
             elif path.startswith("/api/") or path.startswith("/opds"):
-                return self._json(401, {"error": "需要登录"})
+                # 必须带 WWW-Authenticate，否则 OPDS 客户端收不到认证挑战，
+                # 会直接报「无法访问」而不是弹出用户名/密码
+                return self._send(
+                    401,
+                    json.dumps({"error": "需要登录"}, ensure_ascii=False),
+                    "application/json; charset=utf-8",
+                    extra={"WWW-Authenticate":
+                           'Basic realm="BookShelf", charset="UTF-8"'})
             else:
                 return self._send(302, b"", "text/plain",
                                   extra={"Location": "/login?next=" + quote(self.path, safe="/")})
@@ -5071,7 +5401,7 @@ class Handler(BaseHTTPRequestHandler):
                               "application/json; charset=utf-8")
 
         if path == "/opds" or path.startswith("/opds/"):
-            return self._send(200, self.opds_xml(), "application/atom+xml; charset=utf-8")
+            return self.handle_opds(path, parsed)
 
         if path.startswith("/file/"):
             return self.serve_file(safe_rel(path[len("/file/"):]))
@@ -5094,6 +5424,35 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, "<h1>404</h1><p>没有这个页面</p>")
 
     # ---------------- 阅读进度 ----------------
+
+    def handle_archive(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._json(400, {"error": "Content-Length 无效"})
+        if length <= 0 or length > 4096:
+            return self._json(400, {"error": "请求体无效"})
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            return self._json(400, {"error": "JSON 解析失败"})
+        rel = safe_rel(str(payload.get("rel", "")))
+        if not rel or not os.path.isfile(os.path.join(BASE, rel)):
+            return self._json(400, {"error": "参数不合法"})
+        on = 1 if payload.get("on") else 0
+        with _plock:
+            cur = dict(_progress.get(rel) or {})
+            if on:
+                cur["arch"] = 1
+                cur["archAt"] = int(time.time())
+            else:
+                cur.pop("arch", None)
+                cur.pop("archAt", None)
+            if cur:
+                _progress[rel] = cur
+            save_progress(force=True)
+        return self._json(200, {"ok": True, "arch": on})
+
 
     def handle_progress(self):
         try:
@@ -5512,16 +5871,30 @@ class Handler(BaseHTTPRequestHandler):
     def api_toc(self, rel):
         if not os.path.isfile(os.path.join(BASE, rel)):
             return self._json(404, {"error": "文件不存在"})
+        t0 = time.time()
+        ent = _TOC_CACHE.get(rel)
+        if ent is not None and t0 - ent[0] <= _TOC_TTL:
+            return self._send(200, ent[1], "application/json; charset=utf-8",
+                              gz_body=ent[2])
         toc = bookdb.get_toc(rel)
         if toc is None:
             return self._json(404, {"error": "尚未分章入库"})
         total_chars = sum(c["char_count"] for c in toc)
-        return self._json(200, {
+        payload = json.dumps({
             "rel": rel,
             "chapters": toc,
             "chapter_count": len(toc),
             "total_chars": total_chars,
-        })
+        }, ensure_ascii=False)
+        raw = payload.encode("utf-8")
+        gz = gzip.compress(raw, compresslevel=1)
+        if len(raw) <= 524288:      # 超 512KB 的目录不缓存，避免常驻内存过大
+            with _TOC_LOCK:
+                if len(_TOC_CACHE) > 64:
+                    _TOC_CACHE.clear()
+                _TOC_CACHE[rel] = (t0, payload, gz)
+        return self._send(200, payload, "application/json; charset=utf-8",
+                          gz_body=gz)
 
     def api_chapter(self, rel, idx):
         ch = bookdb.get_chapter(rel, idx)
@@ -5624,35 +5997,266 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, json.dumps(data, ensure_ascii=False),
                           "application/json; charset=utf-8")
 
-    def opds_xml(self):
-        books = scan_books()
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # ---------------- OPDS ----------------
+    # 分页大小：单核 Pi 上 60 条一页约 90KB，客户端翻页也顺
+    OPDS_PAGE = 60
+
+    def _opds_base(self):
         host = self.headers.get("Host") or ("%s:%d" % (HOST, PORT))
-        base_url = "http://" + host
-        kind = "application/atom+xml;profile=opds-catalog;kind=acquisition"
-        entries = []
-        for b in books:
-            mime = MIME.get("." + b["ext"], "application/octet-stream")
-            upd = datetime.fromtimestamp(b["mtime"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            q = quote(b["rel"], safe="/")
-            entries.append(
-                f"<entry><title>{xesc(b['name'])}</title><id>urn:b:{xesc(b['rel'])}</id>"
-                f"<updated>{upd}</updated>"
-                f"<content type='text'>{xesc(human_size(b['size']) + ' · ' + b['ext'].upper())}</content>"
-                f"<link rel='http://opds-spec.org/acquisition' href='{base_url}/file/{q}' type='{mime}'/>"
-                f"<link rel='http://opds-spec.org/image' href='{base_url}/cover/{q}' type='image/jpeg'/>"
-                f"<link rel='http://opds-spec.org/image/thumbnail' href='{base_url}/cover/{q}' type='image/jpeg'/>"
-                f"<link rel='alternate' href='{base_url}/read/{q}' type='text/html'/>"
-                "</entry>"
-            )
+        if getattr(self, "_ro", False) and RO_TOKEN:
+            # token 模式下所有自链接/下载链接自动继承 /t/<token> 前缀
+            return "http://" + host + "/t/" + RO_TOKEN
+        return "http://" + host
+
+    def _opds_progress_text(self, b):
+        """把阅读记录拼成客户端能显示的一行描述。"""
+        parts = []
+        pct = int(b.get("pct") or 0)
+        if pct >= 99:
+            parts.append("已读完")
+        elif pct > 0:
+            parts.append("已读 %d%%" % pct)
+        n = int(b.get("readN") or 0)
+        if n > 0:
+            parts.append("读 %d 次" % n)
+        sec = int(b.get("readSec") or 0)
+        if sec >= 60:
+            h, m = sec // 3600, (sec % 3600) // 60
+            parts.append("累计 %d 小时 %d 分" % (h, m) if h else "累计 %d 分钟" % m)
+        t = int(b.get("readAt") or 0)
+        if t > 0:
+            parts.append("最近 " + time.strftime("%m-%d %H:%M", time.localtime(t)))
+        parts.append(human_size(b["size"]))
+        parts.append(b["ext"].upper())
+        return " · ".join(parts)
+
+    def _opds_entry(self, b, base_url):
+        mime = MIME.get("." + b["ext"], "application/octet-stream")
+        upd = datetime.fromtimestamp(
+            b["mtime"], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        q = quote(b["rel"], safe="/")
         return (
-            '<?xml version="1.0" encoding="utf-8"?>'
-            '<feed xmlns="http://www.w3.org/2005/Atom" xmlns:opds="http://opds-spec.org/2010/catalog">'
-            f"<id>urn:bookshelf:root</id><title>我的书库</title><updated>{now}</updated>"
-            f"<link rel='self' href='{base_url}/opds' type='{kind}'/>"
-            f"<link rel='start' href='{base_url}/opds' type='{kind}'/>"
-            + "".join(entries) + "</feed>"
-        )
+            "<entry><title>" + xesc(b["name"]) + "</title>"
+            "<id>urn:b:" + xesc(b["rel"]) + "</id>"
+            "<updated>" + upd + "</updated>"
+            "<content type='text'>"
+            + xesc(self._opds_progress_text(b)) + "</content>"
+            "<link rel='http://opds-spec.org/acquisition' href='"
+            + base_url + "/file/" + q + "' type='" + mime + "'/>"
+            "<link rel='http://opds-spec.org/image' href='"
+            + base_url + "/cover/" + q + "' type='image/jpeg'/>"
+            "<link rel='http://opds-spec.org/image/thumbnail' href='"
+            + base_url + "/cover/" + q + "' type='image/jpeg'/>"
+            "<link rel='alternate' href='"
+            + base_url + "/read/" + q + "' type='text/html'/>"
+            "</entry>")
+
+    def _opds_facets(self, books, base_url):
+        counts = {}
+        for b in books:
+            counts[b["ext"]] = counts.get(b["ext"], 0) + 1
+        out = []
+        for ext in sorted(counts):
+            out.append(
+                "<link rel='http://opds-spec.org/facet' href='"
+                + base_url + "/opds/f/" + quote(ext)
+                + "' title='" + xesc(ext.upper() + " (" + str(counts[ext]) + ")")
+                + "' opds:facetGroup='格式'/>")
+        return "".join(out)
+
+    def _opds_nav(self, books, base_url):
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        counts = {}
+        for b in books:
+            counts[b["ext"]] = counts.get(b["ext"], 0) + 1
+        items = []
+
+        def add(title, href, desc):
+            items.append(
+                "<entry><title>" + xesc(title) + "</title>"
+                "<id>urn:nav:" + xesc(href) + "</id>"
+                "<updated>" + now + "</updated>"
+                "<content type='text'>" + xesc(desc) + "</content>"
+                "<link rel='subsection' href='" + base_url + href
+                + "' type='application/atom+xml;profile=opds-catalog;kind=acquisition'/>"
+                "</entry>")
+
+        add("全部书籍", "/opds/all", "共 %d 本，每页 %d 本" % (len(books), self.OPDS_PAGE))
+        add("最近更新", "/opds/new", "按修改时间倒序")
+        _recent = [b for b in books if int(b.get("readAt") or 0) > 0]
+        _reading = [b for b in books if 0 < int(b.get("pct") or 0) < 99]
+        _done = [b for b in books if int(b.get("pct") or 0) >= 99 or b.get("arch")]
+        add("最近阅读", "/opds/recent",
+            "%d 本，按最后一次阅读时间倒序" % len(_recent))
+        add("在读", "/opds/reading", "%d 本未读完" % len(_reading))
+        add("已读完", "/opds/finished", "%d 本" % len(_done))
+        for ext in sorted(counts):
+            add(ext.upper() + " 格式", "/opds/f/" + quote(ext),
+                "%d 本" % counts[ext])
+        for d in sorted({(b["dir"] or "") for b in books}):
+            n = len([b for b in books if (b["dir"] or "") == d])
+            add("目录：" + (d or "根目录"), "/opds/d/" + quote(d),
+                "%d 本" % n)
+        return "".join(items)
+
+    def _opds_feed(self, books, base_url, title, self_path, page=0, paged=True,
+                   nav_items="", facets="", kind="acquisition"):
+        ktype = "application/atom+xml;profile=opds-catalog;kind=" + kind
+        total = len(books)
+        ps = self.OPDS_PAGE
+        pages = max(1, (total + ps - 1) // ps)
+        if paged:
+            if page > pages - 1:
+                page = pages - 1
+            chunk = books[page * ps:(page + 1) * ps]
+        else:
+            page = 0
+            chunk = books
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        out = [
+            '<?xml version="1.0" encoding="utf-8"?>',
+            '<feed xmlns="http://www.w3.org/2005/Atom"'
+            ' xmlns:opds="http://opds-spec.org/2010/catalog">',
+            "<id>urn:bookshelf:" + xesc(self_path) + "</id>",
+            "<title>" + xesc(title) + "</title>",
+            "<updated>" + now + "</updated>",
+            "<link rel='self' href='" + base_url + self_path + "' type='" + ktype + "'/>",
+            "<link rel='start' href='" + base_url
+            + "/opds/nav' type='application/atom+xml;profile=opds-catalog;kind=navigation'/>",
+            "<link rel='search' href='" + base_url
+            + "/opds/search.xml' type='application/opensearchdescription+xml'/>",
+        ]
+        if paged and pages > 1:
+            sep = "&" if "?" in self_path else "?"
+            if page > 0:
+                out.append("<link rel='previous' href='" + base_url + self_path
+                           + sep + "p=" + str(page - 1) + "' type='" + ktype + "'/>")
+            if page < pages - 1:
+                out.append("<link rel='next' href='" + base_url + self_path
+                           + sep + "p=" + str(page + 1) + "' type='" + ktype + "'/>")
+            out.append("<link rel='first' href='" + base_url + self_path
+                       + sep + "p=0' type='" + ktype + "'/>")
+            out.append("<link rel='last' href='" + base_url + self_path
+                       + sep + "p=" + str(pages - 1) + "' type='" + ktype + "'/>")
+        if facets:
+            out.append(facets)
+        if nav_items:
+            out.append(nav_items)
+        for b in chunk:
+            out.append(self._opds_entry(b, base_url))
+        out.append("</feed>")
+        return "".join(out)
+
+    def _opds_send(self, body, store=True):
+        if store:
+            _opds_cache_put((self._opds_base(), self.path), body)
+        return self._send(200, body, "application/atom+xml; charset=utf-8",
+                          extra={"Cache-Control": "private, max-age=60"})
+
+    def handle_opds(self, path, parsed):
+        base_url = self._opds_base()
+        cached = _opds_cache_get((base_url, self.path))
+        if cached is not None:
+            body, gz = cached
+            return self._send(200, body, "application/atom+xml; charset=utf-8",
+                              extra={"Cache-Control": "private, max-age=60"}, gz_body=gz)
+        books = scan_books()
+        qs = parse_qs(parsed.query)
+        try:
+            page = int((qs.get("p") or ["0"])[0])
+        except (TypeError, ValueError):
+            page = 0
+        if page < 0:
+            page = 0
+        p = path.rstrip("/") or "/opds"
+
+        # 导航目录（分面入口）
+        if p in ("/opds/nav", "/opds/navigation"):
+            return self._opds_send(self._opds_feed(
+                [], base_url, "书库导航", "/opds/nav",
+                nav_items=self._opds_nav(books, base_url), kind="navigation"))
+
+        # OpenSearch 描述，供客户端做 OPDS 搜索
+        if path == "/opds/search.xml":
+            body = (
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<OpenSearchDescription xmlns="http://a9.com/-/spec/opensearch/1.1/">'
+                "<ShortName>书库搜索</ShortName>"
+                "<Description>按书名或所在目录搜索</Description>"
+                "<InputEncoding>UTF-8</InputEncoding>"
+                "<Url type='application/atom+xml;profile=opds-catalog;kind=acquisition' "
+                "template='" + base_url + "/opds/search?q={searchTerms}'/>"
+                "</OpenSearchDescription>")
+            return self._send(200, body,
+                              "application/opensearchdescription+xml; charset=utf-8")
+
+        # 根：保持旧的全量行为（已订阅的客户端不受影响），另加格式分面
+        if p in ("/opds", "/opds/navigation"):
+            return self._opds_send(self._opds_feed(
+                books, base_url, "我的书库", "/opds", paged=False,
+                facets=self._opds_facets(books, base_url)))
+
+        if p == "/opds/all":
+            return self._opds_send(self._opds_feed(
+                books, base_url, "全部书籍", "/opds/all", page=page))
+
+        if p == "/opds/new":
+            recent = sorted(books, key=lambda b: b.get("mtime") or 0,
+                            reverse=True)
+            return self._opds_send(self._opds_feed(
+                recent, base_url, "最近更新", "/opds/new", page=page))
+
+        # ---- 阅读记录 ----
+        if p == "/opds/recent":
+            sel = sorted([b for b in books if int(b.get("readAt") or 0) > 0],
+                         key=lambda b: b.get("readAt") or 0, reverse=True)
+            return self._opds_send(self._opds_feed(
+                sel, base_url, "最近阅读", "/opds/recent", page=page))
+
+        if p == "/opds/reading":
+            sel = sorted([b for b in books if 0 < int(b.get("pct") or 0) < 99],
+                         key=lambda b: b.get("readAt") or 0, reverse=True)
+            return self._opds_send(self._opds_feed(
+                sel, base_url, "在读", "/opds/reading", page=page))
+
+        if p == "/opds/finished":
+            sel = sorted([b for b in books if int(b.get("pct") or 0) >= 99],
+                         key=lambda b: b.get("readAt") or 0, reverse=True)
+            return self._opds_send(self._opds_feed(
+                sel, base_url, "已读完", "/opds/finished", page=page))
+
+        if path.startswith("/opds/f/"):
+            ext = unquote(path[len("/opds/f/"):]).strip().lower().lstrip(".")
+            sel = [b for b in books if (b["ext"] or "").lower() == ext]
+            return self._opds_send(self._opds_feed(
+                sel, base_url, (ext.upper() or "未知") + " 格式",
+                "/opds/f/" + quote(ext), page=page))
+
+        if path.startswith("/opds/d/"):
+            d = unquote(path[len("/opds/d/"):])
+            sel = [b for b in books if (b["dir"] or "") == d]
+            return self._opds_send(self._opds_feed(
+                sel, base_url, d or "根目录", "/opds/d/" + quote(d), page=page))
+
+        if p == "/opds/search":
+            q = (qs.get("q") or [""])[0].strip()
+            if not q:
+                return self._opds_send(self._opds_feed(
+                    [], base_url, "书库导航", "/opds/nav",
+                    nav_items=self._opds_nav(books, base_url),
+                    kind="navigation"))
+            kw = q.lower()
+            sel = [b for b in books
+                   if kw in (b["name"] or "").lower()
+                   or kw in (b["dir"] or "").lower()]
+            return self._opds_send(self._opds_feed(
+                sel, base_url, "搜索：" + q,
+                "/opds/search?q=" + quote(q), page=page))
+
+        # 未知子路径：回退到全量，保持旧行为
+        return self._opds_send(self._opds_feed(
+            books, base_url, "我的书库", "/opds", paged=False,
+            facets=self._opds_facets(books, base_url)))
 
 
 def main():
@@ -5681,13 +6285,17 @@ def main():
     bookdb.register_path_resolver(lambda rel: os.path.join(BASE, rel))
 
     books = scan_books(True)
+    start_pdf_cover_warm(books)
     queued = enqueue_existing(books)
     start_worker()
     start_watcher()
 
-    srv = ThreadingHTTPServer((HOST, PORT), Handler)
-    srv.daemon_threads = True
-    srv.request_queue_size = 32
+    class BookServer(ThreadingHTTPServer):
+        # 监听队列长度必须在 bind 之前生效，实例化后再赋值无效（历史值一直是 5）
+        request_queue_size = 128
+        daemon_threads = True
+
+    srv = BookServer((HOST, PORT), Handler)
     print("bookshelf on %s:%d  base=%s  books=%d  auth=%s  progress=%d  queued=%d"
           % (HOST, PORT, BASE, len(books), "on" if CODE else "off",
              len(_progress), queued))

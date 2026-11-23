@@ -94,6 +94,8 @@ def _connect():
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA synchronous=NORMAL")
+    # SD 卡 4KB 随机读约 1.1ms，把页缓存提到 32MB 减少重复读
+    conn.execute("PRAGMA cache_size=-32768")
     return conn
 
 
