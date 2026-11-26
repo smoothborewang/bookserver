@@ -393,6 +393,43 @@ def _load_ro_token():
 
 
 RO_TOKEN = _load_ro_token()
+
+
+# ---- 服务端 TTS（edge-tts，跨设备可用）----
+TTS_DIR = os.path.join(BOOKS_ROOT, ".tts")
+TTS_VOICE_DEFAULT = "zh-CN-XiaoxiaoNeural"
+_TTS_SEM = threading.Semaphore(1)  # 单核 Pi 上串行合成，避免互相拖慢
+
+try:
+    import edge_tts as _edge_tts  # 启动即加载，避免首次朗读等 5-6 秒
+except Exception:
+    _edge_tts = None
+
+
+def _tts_synth(text, voice, pct):
+    import asyncio
+    import edge_tts
+
+    async def go():
+        comm = edge_tts.Communicate(text, voice, rate="%+d%%" % pct)
+        buf = bytearray()
+        async for ch in comm.stream():
+            if ch.get("type") == "audio":
+                buf.extend(ch["data"])
+        return bytes(buf)
+
+    last = None
+    for _ in range(2):
+        try:
+            data = asyncio.run(go())
+            if data:
+                return data
+        except Exception as ex:
+            last = ex
+    if last:
+        raise last
+    return b""
+
 COVER_DIR = os.path.join(BOOKS_ROOT, ".covers")
 TRASH_DIR = os.path.join(BOOKS_ROOT, ".trash")
 TRASH_DAYS = int(os.environ.get("BOOK_TRASH_DAYS", "30") or 30)
@@ -3264,36 +3301,140 @@ function showPage(n){
 function nextPage(){ if (atEnd) return; if (cur < total - 1) showPage(cur + 1); else showEnd(true); }
 function prevPage(){ if (atEnd){ showEnd(false); return; } if (cur > 0) showPage(cur - 1); }
 
-/* ---------- TTS 朗读（Web Speech） ---------- */
-var TTS_ON=false, TTS_WAIT=500;
+/* ---------- TTS 朗读（服务端 edge-tts，跨设备可用；本地语音包缺失也能读） ---------- */
+var TTS_ON=false, TTS_WAIT=1600, TTS_Q=[], TTS_I=0, TTS_FAIL=0, TTS_SESSION_STARTED=false, TTS_AUD=null, TTS_WATCH=null;
+var TTS_VOICE="zh-CN-XiaoxiaoNeural", TTS_WARMED={};
+
 function ttsCurrentText(){ var el=PGEL[cur]; return el ? el.innerText : ""; }
-function ttsLoop(){
+
+function ttsRate(){
+  var el=document.getElementById("ttsRate");
+  var v=parseFloat(el&&el.value)||1;
+  return Math.max(0.5, Math.min(2, v));
+}
+
+function ttsUrl(txt){
+  return "/api/tts?r="+ttsRate()+"&v="+TTS_VOICE+"&t="+encodeURIComponent(txt);
+}
+
+function ttsSay(msg){
+  try{
+    var d=document.getElementById("ttsMsg");
+    if(!d){ d=document.createElement("div"); d.id="ttsMsg";
+      d.style.cssText="position:fixed;left:50%;bottom:72px;transform:translateX(-50%);max-width:82%;background:rgba(0,0,0,.85);color:#fff;padding:10px 14px;border-radius:10px;font-size:13px;line-height:1.6;z-index:99999;box-shadow:0 4px 16px rgba(0,0,0,.35)";
+      document.body.appendChild(d); }
+    d.textContent=msg; d.style.display="block";
+    clearTimeout(window.__ttsMsgT);
+    window.__ttsMsgT=setTimeout(function(){ if(d.parentNode) d.parentNode.removeChild(d) }, 6000);
+  }catch(e){ try{ console.log("[tts]", msg) }catch(_){} }
+}
+
+function ttsHint(code){
+  if(code==="audio") return "朗读失败：树莓派语音合成没有响应，请检查网络与服务器状态后重试";
+  if(code==="timeout") return "朗读启动超时：语音合成较慢或失败，请重试（首次朗读需 5-10 秒预热，稍后再点一次通常即好）";
+  if(code==="not-allowed") return "浏览器拦截了自动播放：请点击页面任意位置后再点“开始朗读”";
+  if(code==="empty") return "本页没有可朗读的文字";
+  return "朗读中断："+(code||"未知原因");
+}
+
+function ttsChunk(text){
+  var out=[], max=90, s=(text||"").replace(/\s+/g," ").trim(), i=0;
+  while(i<s.length){
+    var end=Math.min(i+max, s.length);
+    if(end<s.length){
+      var cut=-1;
+      for(var k=end;k>i+25;k--){ if("。！？!?；;，,".indexOf(s.charAt(k))>=0){ cut=k+1; break; } }
+      if(cut>0) end=cut;
+    }
+    var piece=s.slice(i,end).trim(); if(piece) out.push(piece);
+    i=end;
+  }
+  return out;
+}
+
+function ttsPageDone(){
+  var hasMore = (cur<total-1);
+  if(typeof totalChapters!=="undefined" && typeof curChap!=="undefined") hasMore = hasMore || (curChap<totalChapters-1);
+  return !hasMore;
+}
+
+function ttsWarm(txt){
+  if(!txt || TTS_WARMED[txt]) return;
+  TTS_WARMED[txt]=1;
+  try{ fetch(ttsUrl(txt), {cache:"force-cache"}).catch(function(){}); }catch(e){}
+}
+
+function ttsStopWatch(){ if(TTS_WATCH){ clearTimeout(TTS_WATCH); TTS_WATCH=null; } }
+
+function ttsStartWatch(){
+  ttsStopWatch();
+  TTS_WATCH=setTimeout(function(){
+    if(!TTS_ON || TTS_SESSION_STARTED) return;
+    ttsSay("正在合成语音，稍等…");
+    TTS_WATCH=setTimeout(function(){
+      TTS_WATCH=null;
+      if(!TTS_ON || TTS_SESSION_STARTED) return;
+      ttsStop();
+      ttsSay(ttsHint("timeout"));
+    }, 17000);
+  }, 15000);
+}
+
+function ttsPlay(i){
   if(!TTS_ON) return;
-  var text=ttsCurrentText();
-  if(!text){ if(cur<total-1){ nextPage(); setTimeout(ttsLoop,TTS_WAIT); } return; }
-  var u=new SpeechSynthesisUtterance(text);
-  u.rate=parseFloat(document.getElementById("ttsRate").value);
-  u.lang="zh-CN";
-  u.onend=function(){
+  if(i>=TTS_Q.length){
+    if(ttsPageDone()){ ttsStop(); return; }
+    nextPage();
+    setTimeout(ttsBeginPage, TTS_WAIT);
+    return;
+  }
+  var txt=TTS_Q[i];
+  if(i+1<TTS_Q.length) ttsWarm(TTS_Q[i+1]);
+  var a=TTS_AUD || (TTS_AUD=new Audio());
+  a.preload="auto";
+  a.onplaying=function(){ TTS_SESSION_STARTED=true; TTS_FAIL=0; ttsStopWatch(); if(TTS_Q[i+1]) ttsWarm(TTS_Q[i+1]); };
+  a.onended=function(){ if(!TTS_ON) return; ttsPlay(i+1); };
+  a.onerror=function(){
     if(!TTS_ON) return;
-    if(cur<total-1){ nextPage(); setTimeout(ttsLoop,TTS_WAIT); }
-    else ttsStop();
+    TTS_FAIL++;
+    if(TTS_FAIL>=2){ ttsStop(); ttsSay(ttsHint("audio")); return; }
+    setTimeout(function(){ if(TTS_ON) ttsPlay(i); }, 700);
   };
-  u.onerror=u.onend;
-  speechSynthesis.speak(u);
+  a.src=ttsUrl(txt);
+  try{
+    var p=a.play();
+    if(p && p.catch) p.catch(function(){ if(!TTS_ON) return; TTS_FAIL++; if(TTS_FAIL>=2){ ttsStop(); ttsSay(ttsHint("not-allowed")); } });
+  }catch(e){ ttsStop(); ttsSay(ttsHint("audio")); }
 }
+
+function ttsBeginPage(){
+  if(!TTS_ON) return;
+  TTS_Q=ttsChunk(ttsCurrentText());
+  TTS_I=0; TTS_FAIL=0;
+  if(!TTS_Q.length){
+    if(ttsPageDone()){ ttsStop(); return; }
+    nextPage();
+    setTimeout(ttsBeginPage, TTS_WAIT);
+    return;
+  }
+  ttsStartWatch();
+  ttsPlay(0);
+}
+
 function ttsStart(){
-  if(!("speechSynthesis" in window)){ toast("当前浏览器不支持语音合成"); return; }
-  TTS_ON=true;
-  document.getElementById("ttsBtn").textContent="停止朗读";
-  speechSynthesis.cancel();
-  ttsLoop();
+  var t=ttsCurrentText();
+  if(!t){ ttsSay(ttsHint("empty")); return; }
+  TTS_ON=true; TTS_SESSION_STARTED=false; TTS_FAIL=0;
+  var b=document.getElementById("ttsBtn"); if(b) b.textContent="停止朗读";
+  ttsBeginPage();
 }
+
 function ttsStop(){
-  TTS_ON=false;
-  try{ speechSynthesis.cancel(); }catch(e){}
-  document.getElementById("ttsBtn").textContent="开始朗读";
+  TTS_ON=false; TTS_Q=[]; ttsStopWatch();
+  if(TTS_AUD){ try{ TTS_AUD.onended=null; TTS_AUD.onerror=null; TTS_AUD.pause(); TTS_AUD.removeAttribute("src"); TTS_AUD.load(); }catch(e){} }
+  var b=document.getElementById("ttsBtn"); if(b) b.textContent="开始朗读";
 }
+
 document.getElementById("ttsBtn").onclick=function(){ TTS_ON?ttsStop():ttsStart(); };
 
 var panel = document.getElementById("panel");
@@ -3968,36 +4109,140 @@ function prevPage(){
   else if(curChap>0) loadChapter(curChap-1,1);
 }
 
-/* ---------- TTS 朗读（Web Speech，跨章等待更久） ---------- */
-var TTS_ON=false, TTS_WAIT=1600;
+/* ---------- TTS 朗读（服务端 edge-tts，跨设备可用；本地语音包缺失也能读） ---------- */
+var TTS_ON=false, TTS_WAIT=1600, TTS_Q=[], TTS_I=0, TTS_FAIL=0, TTS_SESSION_STARTED=false, TTS_AUD=null, TTS_WATCH=null;
+var TTS_VOICE="zh-CN-XiaoxiaoNeural", TTS_WARMED={};
+
 function ttsCurrentText(){ var el=PGEL[cur]; return el ? el.innerText : ""; }
-function ttsLoop(){
+
+function ttsRate(){
+  var el=document.getElementById("ttsRate");
+  var v=parseFloat(el&&el.value)||1;
+  return Math.max(0.5, Math.min(2, v));
+}
+
+function ttsUrl(txt){
+  return "/api/tts?r="+ttsRate()+"&v="+TTS_VOICE+"&t="+encodeURIComponent(txt);
+}
+
+function ttsSay(msg){
+  try{
+    var d=document.getElementById("ttsMsg");
+    if(!d){ d=document.createElement("div"); d.id="ttsMsg";
+      d.style.cssText="position:fixed;left:50%;bottom:72px;transform:translateX(-50%);max-width:82%;background:rgba(0,0,0,.85);color:#fff;padding:10px 14px;border-radius:10px;font-size:13px;line-height:1.6;z-index:99999;box-shadow:0 4px 16px rgba(0,0,0,.35)";
+      document.body.appendChild(d); }
+    d.textContent=msg; d.style.display="block";
+    clearTimeout(window.__ttsMsgT);
+    window.__ttsMsgT=setTimeout(function(){ if(d.parentNode) d.parentNode.removeChild(d) }, 6000);
+  }catch(e){ try{ console.log("[tts]", msg) }catch(_){} }
+}
+
+function ttsHint(code){
+  if(code==="audio") return "朗读失败：树莓派语音合成没有响应，请检查网络与服务器状态后重试";
+  if(code==="timeout") return "朗读启动超时：语音合成较慢或失败，请重试（首次朗读需 5-10 秒预热，稍后再点一次通常即好）";
+  if(code==="not-allowed") return "浏览器拦截了自动播放：请点击页面任意位置后再点“开始朗读”";
+  if(code==="empty") return "本页没有可朗读的文字";
+  return "朗读中断："+(code||"未知原因");
+}
+
+function ttsChunk(text){
+  var out=[], max=90, s=(text||"").replace(/\s+/g," ").trim(), i=0;
+  while(i<s.length){
+    var end=Math.min(i+max, s.length);
+    if(end<s.length){
+      var cut=-1;
+      for(var k=end;k>i+25;k--){ if("。！？!?；;，,".indexOf(s.charAt(k))>=0){ cut=k+1; break; } }
+      if(cut>0) end=cut;
+    }
+    var piece=s.slice(i,end).trim(); if(piece) out.push(piece);
+    i=end;
+  }
+  return out;
+}
+
+function ttsPageDone(){
+  var hasMore = (cur<total-1);
+  if(typeof totalChapters!=="undefined" && typeof curChap!=="undefined") hasMore = hasMore || (curChap<totalChapters-1);
+  return !hasMore;
+}
+
+function ttsWarm(txt){
+  if(!txt || TTS_WARMED[txt]) return;
+  TTS_WARMED[txt]=1;
+  try{ fetch(ttsUrl(txt), {cache:"force-cache"}).catch(function(){}); }catch(e){}
+}
+
+function ttsStopWatch(){ if(TTS_WATCH){ clearTimeout(TTS_WATCH); TTS_WATCH=null; } }
+
+function ttsStartWatch(){
+  ttsStopWatch();
+  TTS_WATCH=setTimeout(function(){
+    if(!TTS_ON || TTS_SESSION_STARTED) return;
+    ttsSay("正在合成语音，稍等…");
+    TTS_WATCH=setTimeout(function(){
+      TTS_WATCH=null;
+      if(!TTS_ON || TTS_SESSION_STARTED) return;
+      ttsStop();
+      ttsSay(ttsHint("timeout"));
+    }, 17000);
+  }, 15000);
+}
+
+function ttsPlay(i){
   if(!TTS_ON) return;
-  var text=ttsCurrentText();
-  if(!text){ if(cur<total-1 || curChap<totalChapters-1){ nextPage(); setTimeout(ttsLoop,TTS_WAIT); } return; }
-  var u=new SpeechSynthesisUtterance(text);
-  u.rate=parseFloat(document.getElementById("ttsRate").value);
-  u.lang="zh-CN";
-  u.onend=function(){
+  if(i>=TTS_Q.length){
+    if(ttsPageDone()){ ttsStop(); return; }
+    nextPage();
+    setTimeout(ttsBeginPage, TTS_WAIT);
+    return;
+  }
+  var txt=TTS_Q[i];
+  if(i+1<TTS_Q.length) ttsWarm(TTS_Q[i+1]);
+  var a=TTS_AUD || (TTS_AUD=new Audio());
+  a.preload="auto";
+  a.onplaying=function(){ TTS_SESSION_STARTED=true; TTS_FAIL=0; ttsStopWatch(); if(TTS_Q[i+1]) ttsWarm(TTS_Q[i+1]); };
+  a.onended=function(){ if(!TTS_ON) return; ttsPlay(i+1); };
+  a.onerror=function(){
     if(!TTS_ON) return;
-    if(cur<total-1 || curChap<totalChapters-1){ nextPage(); setTimeout(ttsLoop,TTS_WAIT); }
-    else ttsStop();
+    TTS_FAIL++;
+    if(TTS_FAIL>=2){ ttsStop(); ttsSay(ttsHint("audio")); return; }
+    setTimeout(function(){ if(TTS_ON) ttsPlay(i); }, 700);
   };
-  u.onerror=u.onend;
-  speechSynthesis.speak(u);
+  a.src=ttsUrl(txt);
+  try{
+    var p=a.play();
+    if(p && p.catch) p.catch(function(){ if(!TTS_ON) return; TTS_FAIL++; if(TTS_FAIL>=2){ ttsStop(); ttsSay(ttsHint("not-allowed")); } });
+  }catch(e){ ttsStop(); ttsSay(ttsHint("audio")); }
 }
+
+function ttsBeginPage(){
+  if(!TTS_ON) return;
+  TTS_Q=ttsChunk(ttsCurrentText());
+  TTS_I=0; TTS_FAIL=0;
+  if(!TTS_Q.length){
+    if(ttsPageDone()){ ttsStop(); return; }
+    nextPage();
+    setTimeout(ttsBeginPage, TTS_WAIT);
+    return;
+  }
+  ttsStartWatch();
+  ttsPlay(0);
+}
+
 function ttsStart(){
-  if(!("speechSynthesis" in window)){ toast("当前浏览器不支持语音合成"); return; }
-  TTS_ON=true;
-  document.getElementById("ttsBtn").textContent="停止朗读";
-  speechSynthesis.cancel();
-  ttsLoop();
+  var t=ttsCurrentText();
+  if(!t){ ttsSay(ttsHint("empty")); return; }
+  TTS_ON=true; TTS_SESSION_STARTED=false; TTS_FAIL=0;
+  var b=document.getElementById("ttsBtn"); if(b) b.textContent="停止朗读";
+  ttsBeginPage();
 }
+
 function ttsStop(){
-  TTS_ON=false;
-  try{ speechSynthesis.cancel(); }catch(e){}
-  document.getElementById("ttsBtn").textContent="开始朗读";
+  TTS_ON=false; TTS_Q=[]; ttsStopWatch();
+  if(TTS_AUD){ try{ TTS_AUD.onended=null; TTS_AUD.onerror=null; TTS_AUD.pause(); TTS_AUD.removeAttribute("src"); TTS_AUD.load(); }catch(e){} }
+  var b=document.getElementById("ttsBtn"); if(b) b.textContent="开始朗读";
 }
+
 document.getElementById("ttsBtn").onclick=function(){ TTS_ON?ttsStop():ttsStart(); };
 
 /* ---------- 章节按需加载与预取 ---------- */
@@ -5345,6 +5590,8 @@ class Handler(BaseHTTPRequestHandler):
                               "application/json; charset=utf-8",
                               extra={"Cache-Control": "private, max-age=30"})
 
+        if path.startswith("/api/tts"):
+            return self.api_tts(parsed)
         if path.startswith("/api/toc/"):
             return self.api_toc(safe_rel(path[len("/api/toc/"):]))
 
@@ -5867,6 +6114,47 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, html)
 
     # ---------------- 分章阅读 API ----------------
+
+    def api_tts(self, parsed):
+        from urllib.parse import parse_qs
+        q = parse_qs(parsed.query)
+        text = (q.get("t", [""])[0] or "").strip()
+        if not text:
+            return self._send(400, b"empty", "text/plain; charset=utf-8")
+        text = text[:600]
+        try:
+            rate = float(q.get("r", ["1.0"])[0])
+        except Exception:
+            rate = 1.0
+        pct = int(round((rate - 1) * 100))
+        pct = max(-40, min(80, pct))
+        voice = q.get("v", [TTS_VOICE_DEFAULT])[0]
+        if not re.match(r"^[A-Za-z]{2}-[A-Za-z]{2,4}-[A-Za-z]+Neural$", voice or ""):
+            voice = TTS_VOICE_DEFAULT
+        key = hashlib.sha1(("%s|%d|%s" % (voice, pct, text)).encode("utf-8")).hexdigest()[:24]
+        try:
+            os.makedirs(TTS_DIR, exist_ok=True)
+        except Exception:
+            pass
+        path = os.path.join(TTS_DIR, key + ".mp3")
+        if not (os.path.exists(path) and os.path.getsize(path) > 0):
+            try:
+                with _TTS_SEM:
+                    data = _tts_synth(text, voice, pct)
+            except Exception as ex:
+                return self._send(502, ("tts-error: %s" % ex).encode("utf-8"), "text/plain; charset=utf-8")
+            if not data:
+                return self._send(502, b"tts-empty", "text/plain; charset=utf-8")
+            tmp = path + ".%d.part" % os.getpid()
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)
+        try:
+            with open(path, "rb") as f:
+                body = f.read()
+        except Exception as ex:
+            return self._send(500, str(ex).encode("utf-8"), "text/plain; charset=utf-8")
+        return self._send(200, body, "audio/mpeg", extra={"Cache-Control": "public, max-age=2592000"})
 
     def api_toc(self, rel):
         if not os.path.isfile(os.path.join(BASE, rel)):
