@@ -3024,6 +3024,21 @@ button:active{background:var(--btnact)}
       <option value="0.8">0.8x</option><option value="1" selected>1.0x</option>
       <option value="1.3">1.3x</option><option value="1.6">1.6x</option>
     </select></div>
+  <div class="prow"><span class="plab">音色</span>
+    <select id="ttsVoice" style="flex:1;min-width:0">
+      <option value="zh-CN-XiaoxiaoNeural" selected>晓晓 · 女 · 温和</option>
+      <option value="zh-CN-XiaoyiNeural">晓伊 · 女 · 活泼</option>
+      <option value="zh-CN-YunxiNeural">云希 · 男 · 青年</option>
+      <option value="zh-CN-YunjianNeural">云健 · 男 · 播音腔</option>
+      <option value="zh-CN-YunyangNeural">云扬 · 男 · 新闻</option>
+      <option value="en-US-AriaNeural">Aria · 英文女声</option>
+      <option value="en-US-GuyNeural">Guy · 英文男声</option>
+    </select></div>
+  <div class="prow"><span class="plab">音量</span>
+    <select id="ttsVol">
+      <option value="0.4">40%</option><option value="0.7">70%</option>
+      <option value="1" selected>100%</option>
+    </select></div>
 </div>
 <div id="tocWrap" class="hide"><div id="tocBox">
   <div id="tocHead"><span>目录</span><button id="tocClose" type="button">关闭</button></div>
@@ -3313,8 +3328,20 @@ function ttsRate(){
   return Math.max(0.5, Math.min(2, v));
 }
 
+function ttsVoiceName(){
+  var el=document.getElementById("ttsVoice");
+  var v=(el && el.value) || TTS_VOICE;
+  return /^[A-Za-z]{2}-[A-Za-z]{2,4}-[A-Za-z]+Neural$/.test(v) ? v : TTS_VOICE;
+}
+
+function ttsVolume(){
+  var el=document.getElementById("ttsVol");
+  var v=parseFloat(el && el.value);
+  return (v>0.05 && v<=1) ? v : 1;
+}
+
 function ttsUrl(txt){
-  return "/api/tts?r="+ttsRate()+"&v="+TTS_VOICE+"&t="+encodeURIComponent(txt);
+  return "/api/tts?r="+ttsRate()+"&v="+ttsVoiceName()+"&t="+encodeURIComponent(txt);
 }
 
 function ttsSay(msg){
@@ -3392,6 +3419,7 @@ function ttsPlay(i){
   if(i+1<TTS_Q.length) ttsWarm(TTS_Q[i+1]);
   var a=TTS_AUD || (TTS_AUD=new Audio());
   a.preload="auto";
+  a.volume=ttsVolume();
   a.onplaying=function(){ TTS_SESSION_STARTED=true; TTS_FAIL=0; ttsStopWatch(); if(TTS_Q[i+1]) ttsWarm(TTS_Q[i+1]); };
   a.onended=function(){ if(!TTS_ON) return; ttsPlay(i+1); };
   a.onerror=function(){
@@ -3436,6 +3464,23 @@ function ttsStop(){
 }
 
 document.getElementById("ttsBtn").onclick=function(){ TTS_ON?ttsStop():ttsStart(); };
+
+(function(){
+  var sv=document.getElementById("ttsVoice"), svo=document.getElementById("ttsVol");
+  try{
+    if(sv && localStorage.bsTtsVoice) sv.value=localStorage.bsTtsVoice;
+    if(svo && localStorage.bsTtsVol) svo.value=localStorage.bsTtsVol;
+  }catch(e){}
+  if(sv) sv.addEventListener("change", function(){
+    try{ localStorage.bsTtsVoice=sv.value; }catch(e){}
+    if(TTS_ON) ttsSay("音色已切换，下一句起生效");
+  });
+  if(svo) svo.addEventListener("change", function(){
+    try{ localStorage.bsTtsVol=svo.value; }catch(e){}
+    if(TTS_AUD) TTS_AUD.volume=ttsVolume();
+    if(TTS_ON) ttsSay("音量已调整");
+  });
+})();
 
 var panel = document.getElementById("panel");
 document.getElementById("theme").onclick = function(){ panel.classList.toggle("hide") };
@@ -3839,6 +3884,21 @@ button:active{background:var(--btnact)}
       <option value="0.8">0.8x</option><option value="1" selected>1.0x</option>
       <option value="1.3">1.3x</option><option value="1.6">1.6x</option>
     </select></div>
+  <div class="prow"><span class="plab">音色</span>
+    <select id="ttsVoice" style="flex:1;min-width:0">
+      <option value="zh-CN-XiaoxiaoNeural" selected>晓晓 · 女 · 温和</option>
+      <option value="zh-CN-XiaoyiNeural">晓伊 · 女 · 活泼</option>
+      <option value="zh-CN-YunxiNeural">云希 · 男 · 青年</option>
+      <option value="zh-CN-YunjianNeural">云健 · 男 · 播音腔</option>
+      <option value="zh-CN-YunyangNeural">云扬 · 男 · 新闻</option>
+      <option value="en-US-AriaNeural">Aria · 英文女声</option>
+      <option value="en-US-GuyNeural">Guy · 英文男声</option>
+    </select></div>
+  <div class="prow"><span class="plab">音量</span>
+    <select id="ttsVol">
+      <option value="0.4">40%</option><option value="0.7">70%</option>
+      <option value="1" selected>100%</option>
+    </select></div>
 </div>
 <div id="tocWrap" class="hide"><div id="tocBox">
   <div id="tocHead"><span>目录</span><button id="tocClose" type="button">关闭</button></div>
@@ -4121,8 +4181,20 @@ function ttsRate(){
   return Math.max(0.5, Math.min(2, v));
 }
 
+function ttsVoiceName(){
+  var el=document.getElementById("ttsVoice");
+  var v=(el && el.value) || TTS_VOICE;
+  return /^[A-Za-z]{2}-[A-Za-z]{2,4}-[A-Za-z]+Neural$/.test(v) ? v : TTS_VOICE;
+}
+
+function ttsVolume(){
+  var el=document.getElementById("ttsVol");
+  var v=parseFloat(el && el.value);
+  return (v>0.05 && v<=1) ? v : 1;
+}
+
 function ttsUrl(txt){
-  return "/api/tts?r="+ttsRate()+"&v="+TTS_VOICE+"&t="+encodeURIComponent(txt);
+  return "/api/tts?r="+ttsRate()+"&v="+ttsVoiceName()+"&t="+encodeURIComponent(txt);
 }
 
 function ttsSay(msg){
@@ -4200,6 +4272,7 @@ function ttsPlay(i){
   if(i+1<TTS_Q.length) ttsWarm(TTS_Q[i+1]);
   var a=TTS_AUD || (TTS_AUD=new Audio());
   a.preload="auto";
+  a.volume=ttsVolume();
   a.onplaying=function(){ TTS_SESSION_STARTED=true; TTS_FAIL=0; ttsStopWatch(); if(TTS_Q[i+1]) ttsWarm(TTS_Q[i+1]); };
   a.onended=function(){ if(!TTS_ON) return; ttsPlay(i+1); };
   a.onerror=function(){
@@ -4244,6 +4317,23 @@ function ttsStop(){
 }
 
 document.getElementById("ttsBtn").onclick=function(){ TTS_ON?ttsStop():ttsStart(); };
+
+(function(){
+  var sv=document.getElementById("ttsVoice"), svo=document.getElementById("ttsVol");
+  try{
+    if(sv && localStorage.bsTtsVoice) sv.value=localStorage.bsTtsVoice;
+    if(svo && localStorage.bsTtsVol) svo.value=localStorage.bsTtsVol;
+  }catch(e){}
+  if(sv) sv.addEventListener("change", function(){
+    try{ localStorage.bsTtsVoice=sv.value; }catch(e){}
+    if(TTS_ON) ttsSay("音色已切换，下一句起生效");
+  });
+  if(svo) svo.addEventListener("change", function(){
+    try{ localStorage.bsTtsVol=svo.value; }catch(e){}
+    if(TTS_AUD) TTS_AUD.volume=ttsVolume();
+    if(TTS_ON) ttsSay("音量已调整");
+  });
+})();
 
 /* ---------- 章节按需加载与预取 ---------- */
 function setLoading(on){ document.getElementById("loading").classList.toggle("on",on); }
@@ -4653,11 +4743,7 @@ button:active{background:var(--btnact)}
     <select id="jumpUnit"><option value="chap">章节</option><option value="pct">全书%</option></select>
     <button id="jumpBtn" type="button">跳转</button></div>
   <div class="prow"><span class="plab">朗读</span>
-    <button id="ttsBtn" type="button">开始朗读</button>
-    <select id="ttsRate">
-      <option value="0.8">0.8x</option><option value="1" selected>1.0x</option>
-      <option value="1.3">1.3x</option><option value="1.6">1.6x</option>
-    </select></div>
+    <span class="fnote">本书还在后台解析，解析完成后即可朗读</span></div>
 </div>
 <script src="/static/jszip.min.js"></script>
 <script src="/static/epub.min.js"></script>
